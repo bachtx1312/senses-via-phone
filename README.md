@@ -1,8 +1,22 @@
 # senses-via-phone (svp)
 
-Turn your Android phone into a low-latency USB microphone for Linux. Similar to WO Mic — no root, no Wi-Fi required.
+Turn your Android phone into a low-latency USB microphone for Linux. Similar to WO Mic — no root required.
 
-Audio is captured on the phone, Opus-encoded, and streamed over USB via ADB port forwarding. Linux receives it and exposes a **"Phone Microphone"** virtual device that works in Discord, OBS, Zoom, Audacity, and any PipeWire/PulseAudio application.
+Audio is captured on the phone, Opus-encoded, and streamed over TCP. Linux receives it and exposes a **"Phone Microphone"** virtual device that works in Discord, OBS, Zoom, Audacity, and any PipeWire / PulseAudio application.
+
+---
+
+## Transport options
+
+Three ways to connect — choose based on what's convenient:
+
+| Mode | Command | Requires |
+|---|---|---|
+| **USB tethering** | `svp --tether` | Enable "USB tethering" in phone Settings |
+| **Wi-Fi** | `svp --wifi <phone-ip>` | Phone and PC on the same network |
+| **USB / ADB** | `svp --usb` | Developer Mode + USB Debugging enabled |
+
+**USB tethering** is the easiest no-developer-mode option — just plug in the cable and toggle one setting.
 
 ---
 
@@ -10,11 +24,11 @@ Audio is captured on the phone, Opus-encoded, and streamed over USB via ADB port
 
 ```
 Phone mic → Opus encode → TCP :12345
-                               ↕ ADB USB forward
+                               ↕  (ADB forward  |  Wi-Fi  |  USB tether)
                          Linux client → libpulse → "Phone Microphone"
 ```
 
-The Android app acts as a TCP server. The Linux client runs `adb forward` automatically, then connects to `localhost:12345` through the USB cable.
+The Android app acts as a TCP server on port 12345. The Linux client connects to it using whichever transport you choose.
 
 ---
 
@@ -22,12 +36,11 @@ The Android app acts as a TCP server. The Linux client runs `adb forward` automa
 
 ### Phone
 - Android 8.0+ (API 26)
-- USB debugging enabled (`Settings → Developer Options → USB Debugging`)
-- Connected to PC via USB cable
+- USB cable (for USB / tethering modes)
 
 ### Linux
 - PipeWire (with `pipewire-pulse`) **or** PulseAudio
-- `adb` (Android Platform Tools)
+- `adb` — only needed for `--usb` mode
 - Rust toolchain (stable)
 - System libraries: `libopus`, `libpulse`
 
@@ -58,7 +71,7 @@ git submodule update --init
 
 ### 2. Build the Linux client
 
-Install system dependencies first:
+Install system dependencies:
 
 ```bash
 # Arch / CachyOS / Manjaro
@@ -67,6 +80,8 @@ sudo pacman -S rust opus libpulse pipewire-pulse android-tools pkg-config
 # Ubuntu / Debian
 sudo apt install cargo libopus-dev libpulse-dev pipewire pipewire-pulse adb pkg-config
 ```
+
+> `android-tools` / `adb` is only required if you plan to use `--usb` mode.
 
 Build:
 
@@ -91,16 +106,11 @@ cargo build --release
 
 ```bash
 cd android
-
-# First time only: generate the Gradle wrapper
-gradle wrapper
-
 ./gradlew assembleDebug
 adb install app/build/outputs/apk/debug/app-debug.apk
 ```
 
-> **NDK requirement**: Gradle will download the NDK automatically if `ANDROID_NDK_HOME` is not set.
-> If you prefer to set it manually: `export ANDROID_NDK_HOME=/path/to/ndk`.
+> **NDK**: Gradle downloads the NDK automatically. To set it manually: `export ANDROID_NDK_HOME=/path/to/ndk`.
 
 ---
 
@@ -111,26 +121,53 @@ adb install app/build/outputs/apk/debug/app-debug.apk
 1. Open **SVP** on your phone.
 2. Tap **Start**.
 3. Grant the microphone permission when prompted.
-4. The app shows "Waiting for client…" — this is normal.
+4. The app shows connection hints for all three transport modes, including the phone's Wi-Fi IP.
 
-### Step 2 — Connect on Linux
+### Step 2 — Connect on Linux (pick one transport)
 
+---
+
+#### USB tethering (no Developer Mode required)
+
+1. Plug the phone into the PC with a USB cable.
+2. On the phone: **Settings → Hotspot & tethering → USB tethering** → enable.
+3. Run:
 ```bash
-# Plug in USB cable, then:
-./linux/target/release/svp --audio --usb
+svp --tether
 ```
 
-The client:
-1. Runs `adb forward tcp:12345 tcp:12345` automatically.
-2. Connects to the phone.
-3. Creates a **"Phone Microphone"** virtual device.
-4. Prints a stats line every 5 seconds.
+`--tether` auto-detects the phone's IP by parsing `ip route` and checking which default gateway belongs to a USB network interface (via sysfs). This works regardless of what subnet your phone assigns — `192.168.42.x`, `10.x.x.x`, or otherwise. If auto-detection fails, it falls back to `192.168.42.129` with a warning; you can always use `svp --wifi <phone-ip>` instead.
 
-The phone's status chip changes to **Connected**.
+---
+
+#### Wi-Fi (no Developer Mode required)
+
+1. Make sure phone and PC are on the same Wi-Fi network.
+2. The phone's IP is shown in the SVP app after tapping **Start**.
+3. Run:
+```bash
+svp --wifi 192.168.1.42   # use the IP shown in the app
+```
+
+---
+
+#### USB / ADB (requires Developer Mode)
+
+1. Enable **Developer Options** on the phone (`Settings → About phone` → tap Build number 7×).
+2. Enable **USB Debugging** inside Developer Options.
+3. Plug in the USB cable and accept the authorization prompt on the phone.
+4. Run:
+```bash
+svp --usb
+```
+
+The client runs `adb forward tcp:12345 tcp:12345` automatically.
+
+---
 
 ### Step 3 — Select the microphone
 
-In your application (Discord, OBS, etc.) select **Phone Microphone** as the input device. It appears as a regular microphone source.
+In your application (Discord, OBS, etc.) select **Phone Microphone** as the input device.
 
 ---
 
@@ -139,29 +176,17 @@ In your application (Discord, OBS, etc.) select **Phone Microphone** as the inpu
 ```
 svp [OPTIONS]
 
+Transport (pick one):
+      --usb              USB via ADB port-forward (requires Developer Mode) [default]
+      --wifi <PHONE_IP>  Connect directly to phone's IP (same Wi-Fi network)
+      --tether           USB tethering — no Developer Mode required
+
 Options:
-  --usb              Use USB/ADB transport (default: true)
-  --port <PORT>      TCP port to forward and connect to [default: 12345]
-  --jitter-ms <MS>   Jitter buffer depth in milliseconds [default: 60]
-  --no-adb           Skip running `adb forward` automatically
-  -v, --verbose      Enable verbose logging
-  -h, --help         Print help
-```
-
-Examples:
-
-```bash
-# Standard USB connection
-svp --audio --usb
-
-# Higher jitter buffer for unstable connections
-svp --audio --usb --jitter-ms 120
-
-# Skip auto-forward if you ran `adb forward` manually
-svp --audio --usb --no-adb
-
-# Verbose output for debugging
-svp --audio --usb --verbose
+      --port <PORT>        TCP port the SVP app listens on [default: 12345]
+      --jitter-ms <MS>     Jitter buffer depth in milliseconds [default: 60]
+      --no-adb             Skip `adb forward` (USB mode only)
+  -v, --verbose            Enable verbose logging
+  -h, --help               Print help
 ```
 
 ---
@@ -183,56 +208,62 @@ Changes take effect on the next **Start**.
 
 ## Troubleshooting
 
-### "adb forward failed" on Linux
+### USB tethering — can't connect
 
 ```bash
-# Check device is visible
-adb devices
+# Check the tether interface appeared
+ip link show   # look for usb0, enp0sXX, or similar
 
-# Should show something like:
-# List of devices attached
-# R58Nxxxxxxx    device
+# Verify the phone's address is reachable
+ping 192.168.42.129
 ```
 
-- Make sure USB Debugging is enabled on the phone.
+- Make sure "USB tethering" is **on**, not just "Hotspot".
 - Try a different USB cable or port.
-- On some distros you may need to add udev rules: `sudo apt install android-sdk-platform-tools-common`
+- If the auto-detected IP is wrong, run `ip route` and look for a route via a USB interface (e.g. `usb0`, `rndis0`, `enp*u*`); use `svp --wifi <gateway-ip>` as a fallback.
 
-### Phone shows "Waiting for client…" but Linux can't connect
+### Wi-Fi — can't connect
 
-Run `adb forward` manually and retry with `--no-adb`:
+- Confirm phone and PC are on the **same** network (not guest vs main).
+- Check phone firewall / VPN isn't blocking port 12345.
+- Try pinging the phone IP from the PC first: `ping <phone-ip>`.
+
+### USB/ADB — "adb forward failed"
+
 ```bash
-adb forward tcp:12345 tcp:12345
-svp --audio --usb --no-adb
+adb devices   # should show your device, not "unauthorized"
 ```
 
-### "Phone Microphone" not appearing in application
+- Make sure USB Debugging is enabled and you accepted the authorization prompt.
+- Try: `adb kill-server && adb start-server`
 
-Check that the virtual device was created:
+### "Phone Microphone" not appearing in applications
+
 ```bash
 pactl list sources short | grep svp
 ```
 
-If nothing shows, run `svp --verbose` to see any `pactl` errors.
+If empty, run `svp --verbose` to see `pactl` errors.
 
-### Audio is choppy or crackles
+### Audio is choppy
 
 Increase the jitter buffer:
 ```bash
-svp --audio --usb --jitter-ms 120
+svp --tether --jitter-ms 120
 ```
 
-If it persists, check USB connection quality — a direct port (not a hub) is recommended.
+For Wi-Fi specifically, a 120–160 ms buffer is recommended.
 
-### Build error: "libopus not found"
+### Build error: "libopus not found" (Linux)
 
-On the Linux side:
 ```bash
-pkg-config --modversion opus   # should print a version number
+pkg-config --modversion opus   # should print a version
 ```
-Install `libopus-dev` (Debian/Ubuntu) or `opus` (Arch) if missing.
 
-On Android — make sure the submodule is initialised:
+Install `libopus-dev` (Debian/Ubuntu) or `opus` (Arch).
+
+### Build error: opus submodule missing (Android)
+
 ```bash
 git submodule update --init
 ls android/app/src/main/cpp/opus/include/opus.h   # should exist
@@ -242,12 +273,12 @@ ls android/app/src/main/cpp/opus/include/opus.h   # should exist
 
 ## Architecture notes
 
-- **Transport**: TCP socket. Android is the server (port 12345), Linux connects through `adb forward`.
-- **Codec**: Opus, VOIP application mode, 20 ms frames, 32 kbps, 48 kHz mono.
-- **Packet format**: 18-byte header (magic, version, type, seq, timestamp, length) + payload + CRC32 trailer.
-- **Packet loss**: detected via sequence number gaps → Opus PLC (forward error correction) fills the gap.
-- **Virtual mic**: created with `pactl module-null-sink` + `module-remap-source`. Works with both PipeWire (via `pipewire-pulse`) and native PulseAudio.
-- **Backend detection**: checks for `$XDG_RUNTIME_DIR/pipewire-0` at startup.
+- **Transport**: TCP socket. Android is the server (port 12345).
+- **Codec**: Opus VOIP mode, 20 ms frames, 32 kbps, 48 kHz mono.
+- **Packet format**: 18-byte header (magic `SV`, version, type, seq, timestamp µs, length) + payload + CRC32.
+- **Packet loss**: detected by sequence number gaps → Opus PLC fills in concealment frames.
+- **Virtual mic**: `pactl module-null-sink` + `module-remap-source`. Works with PipeWire (via `pipewire-pulse`) and native PulseAudio. Stale modules from a previous crash are cleaned up automatically on next launch.
+- **Backend detection**: checks `$XDG_RUNTIME_DIR/pipewire-0` at startup.
 
 ---
 

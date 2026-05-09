@@ -2,6 +2,8 @@ package com.svp.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -114,8 +116,15 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
             }
 
             if (running) {
+                val phoneIp = remember { localIpAddress() }
+                val hint = if (phoneIp != null)
+                    "Wi-Fi:    svp --wifi $phoneIp\n" +
+                    "Tether:   svp --tether  (enable USB tethering in Settings)\n" +
+                    "USB/ADB:  svp --usb"
+                else
+                    "svp --usb  |  svp --tether  |  svp --wifi <phone-ip>"
                 Text(
-                    "On Linux: svp --audio --usb",
+                    hint,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.outline,
                 )
@@ -130,6 +139,14 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
         }
     }
 }
+
+private fun localIpAddress(): String? = try {
+    NetworkInterface.getNetworkInterfaces()
+        ?.toList()
+        ?.flatMap { it.inetAddresses.toList() }
+        ?.firstOrNull { !it.isLoopbackAddress && it is Inet4Address }
+        ?.hostAddress
+} catch (_: Exception) { null }
 
 @Composable
 private fun StatRow(label: String, value: String) {

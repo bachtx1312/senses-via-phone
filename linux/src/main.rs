@@ -5,6 +5,7 @@ mod connection;
 mod decoder;
 mod jitter_buffer;
 mod protocol;
+mod tether;
 
 use anyhow::Result;
 use clap::Parser;
@@ -33,18 +34,33 @@ fn main() -> Result<()> {
     // Clean up any stale modules left by a previous crashed session.
     cleanup_pa_modules();
 
-    // ADB port forward
-    if !args.no_adb {
+    // Resolve transport → (remote address, whether to run adb forward)
+    let (addr, run_adb) = if let Some(ref ip) = args.wifi {
+        log::info!("Transport: Wi-Fi → {ip}:{}", args.port);
+        (format!("{ip}:{}", args.port), false)
+    } else if args.tether {
+        let ip = tether::detect_phone_ip().unwrap_or_else(|| {
+            log::warn!("Could not auto-detect tether IP; falling back to 192.168.42.129");
+            log::warn!("If connection fails, use: svp --wifi <phone-ip>");
+            "192.168.42.129".to_string()
+        });
+        log::info!("Transport: USB tethering → {ip}:{}", args.port);
+        log::info!("Make sure 'USB tethering' is enabled in phone Settings → Hotspot.");
+        (format!("{ip}:{}", args.port), false)
+    } else {
+        log::info!("Transport: USB/ADB → 127.0.0.1:{}", args.port);
+        (format!("127.0.0.1:{}", args.port), !args.no_adb)
+    };
+
+    if run_adb {
         match adb::forward(args.port) {
             Ok(_)  => {}
             Err(e) => {
                 log::warn!("ADB forward skipped: {e}");
-                log::warn!("Make sure the phone is connected and Developer Options are enabled.");
+                log::warn!("Tip: use --wifi <phone-ip> or --tether to connect without Developer Mode.");
             }
         }
     }
-
-    let addr     = format!("127.0.0.1:{}", args.port);
     let shutdown = Arc::new(AtomicBool::new(false));
 
     // Store a clone in the global so the signal handler can set it.
@@ -121,7 +137,7 @@ fn main() -> Result<()> {
     // hasn't run yet (e.g. the thread is blocked in pa.write).
     cleanup_pa_modules();
 
-    if !args.no_adb {
+    if run_adb {
         adb::remove_forward(args.port);
     }
 
