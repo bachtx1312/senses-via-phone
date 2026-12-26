@@ -1,11 +1,28 @@
 use clap::Parser;
 
 #[derive(Parser, Debug, Clone)]
-#[command(name = "svp", about = "Stream phone microphone to Linux over USB (ADB)")]
+#[command(
+    name = "svp",
+    about = "Stream Android phone microphone and camera to Linux"
+)]
 pub struct Cli {
-    /// Stream audio (the only mode in v1; reserved for future video support)
-    #[arg(long, default_value_t = true)]
-    pub audio: bool,
+    // ── Streams ──────────────────────────────────────────────────────────────
+
+    /// Disable audio (microphone) streaming
+    #[arg(long, default_value_t = false)]
+    pub no_audio: bool,
+
+    /// Enable camera video streaming to a v4l2loopback virtual webcam
+    #[arg(long, default_value_t = false)]
+    pub video: bool,
+
+    /// Explicit v4l2loopback device path (e.g. /dev/video10). Implies --video.
+    #[arg(long, value_name = "PATH")]
+    pub video_device: Option<String>,
+
+    /// Extra clockwise rotation override in degrees (0, 90, 180, 270) applied on Linux
+    #[arg(long, value_name = "DEG")]
+    pub rotate: Option<u16>,
 
     // ── Transport (pick one) ─────────────────────────────────────────────────
 
@@ -19,8 +36,7 @@ pub struct Cli {
     pub wifi: Option<String>,
 
     /// USB tethering: enable "USB tethering" in phone Settings → Hotspot.
-    /// No Developer Mode required. Connects to Android's fixed tether IP
-    /// (192.168.42.129) automatically.
+    /// No Developer Mode required.
     #[arg(long, conflicts_with_all = ["usb", "wifi"])]
     pub tether: bool,
 
@@ -30,7 +46,7 @@ pub struct Cli {
     #[arg(long, default_value_t = 12_345)]
     pub port: u16,
 
-    /// Target jitter buffer depth in milliseconds
+    /// Target audio jitter buffer depth in milliseconds
     #[arg(long, default_value_t = 60)]
     pub jitter_ms: u32,
 
@@ -41,4 +57,14 @@ pub struct Cli {
     /// Verbose logging
     #[arg(short, long, default_value_t = false)]
     pub verbose: bool,
+}
+
+impl Cli {
+    pub fn audio_enabled(&self) -> bool {
+        !self.no_audio
+    }
+
+    pub fn video_enabled(&self) -> bool {
+        self.video || self.video_device.is_some()
+    }
 }

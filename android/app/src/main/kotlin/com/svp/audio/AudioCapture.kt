@@ -13,11 +13,9 @@ class AudioCapture(
     private val enableAgc: Boolean = false,
     private val enableEchoCancellation: Boolean = false,
 ) {
-    companion object {
-        // 20 ms at 48 kHz = 960 samples; 2 bytes per sample (PCM 16-bit mono)
-        const val SAMPLES_PER_FRAME = 960
-        const val BYTES_PER_FRAME = SAMPLES_PER_FRAME * 2
-    }
+    /** 20 ms frame size in samples for the configured Opus-compatible sample rate. */
+    val samplesPerFrame: Int = sampleRate / 50
+    val bytesPerFrame: Int = samplesPerFrame * 2
 
     @Volatile private var running = false
 
@@ -27,7 +25,7 @@ class AudioCapture(
     private var echoCanceler: AcousticEchoCanceler? = null
 
     /**
-     * Blocks the calling thread, emitting one [BYTES_PER_FRAME]-byte PCM frame per call to
+     * Blocks the calling thread, emitting one [bytesPerFrame]-byte PCM frame per call to
      * [onFrame]. Returns when [stop] is called.
      */
     fun start(onFrame: (ByteArray) -> Unit) {
@@ -37,7 +35,7 @@ class AudioCapture(
             AudioFormat.ENCODING_PCM_16BIT,
         )
         // Keep at least 4 frames in the hardware buffer to avoid overruns.
-        val bufSize = maxOf(minBuf, BYTES_PER_FRAME * 4)
+        val bufSize = maxOf(minBuf, bytesPerFrame * 4)
 
         val rec = AudioRecord(
             MediaRecorder.AudioSource.VOICE_COMMUNICATION,
@@ -61,12 +59,12 @@ class AudioCapture(
         rec.startRecording()
         running = true
 
-        val frame = ByteArray(BYTES_PER_FRAME)
+        val frame = ByteArray(bytesPerFrame)
         while (running) {
             var offset = 0
             // AudioRecord.read() may return fewer bytes than requested; loop until full frame.
-            while (offset < BYTES_PER_FRAME && running) {
-                val n = rec.read(frame, offset, BYTES_PER_FRAME - offset)
+            while (offset < bytesPerFrame && running) {
+                val n = rec.read(frame, offset, bytesPerFrame - offset)
                 if (n > 0) offset += n
             }
             if (running) onFrame(frame.copyOf())
@@ -78,7 +76,8 @@ class AudioCapture(
         noiseSuppressor?.release()
         agc?.release()
         echoCanceler?.release()
-        record?.apply { stop(); release() }
+        runCatching { record?.stop() }
+        runCatching { record?.release() }
         record = null
     }
 }

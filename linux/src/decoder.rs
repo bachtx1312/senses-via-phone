@@ -17,6 +17,12 @@ impl OpusDecoder {
         Ok(Self { inner, last_seq: None, lost_packets: 0 })
     }
 
+    /// Reset sequence tracking when a new TCP session begins so reconnection
+    /// does not trigger spurious PLC frames.
+    pub fn reset_sequence(&mut self) {
+        self.last_seq = None;
+    }
+
     /// Decode one Opus packet into `out_pcm` (f32 mono, FRAME_SAMPLES long).
     /// If a gap in sequence numbers is detected, inserts PLC frames first.
     pub fn decode(&mut self, seq: u32, opus_data: &[u8], out_pcm: &mut Vec<Vec<f32>>) -> Result<()> {

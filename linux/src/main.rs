@@ -6,8 +6,9 @@ mod decoder;
 mod jitter_buffer;
 mod protocol;
 mod tether;
+mod video;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::Parser;
 use cli::Cli;
 use decoder::OpusDecoder;
@@ -15,12 +16,12 @@ use jitter_buffer::JitterBuffer;
 use std::{
     process::Command,
     sync::{
-        OnceLock,
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::{Duration, Instant},
 };
+use video::{decoder::H264Decoder, v4l2::V4l2Sink, VideoQueue};
 
 // Stored once so the async-signal-safe handler can reach it without heap allocation.
 static SHUTDOWN: OnceLock<Arc<AtomicBool>> = OnceLock::new();
@@ -31,8 +32,21 @@ fn main() -> Result<()> {
     let log_level = if args.verbose { "debug" } else { "info" };
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(log_level)).init();
 
-    // Clean up any stale modules left by a previous crashed session.
-    cleanup_pa_modules();
+    let audio_enabled = args.audio_enabled();
+    let video_enabled = args.video_enabled();
+
+    if !audio_enabled && !video_enabled {
+        bail!("Both audio and video are disabled. Remove --no-audio or pass --video.");
+    }
+
+    let extra_rot_quarters: Option<u8> = match args.rotate {
+        None => None,
+        Some(0) => Some(0),
+        Some(90) => Some(1),
+        Some(180) => Some(2),
+        Some(270) => Some(3),
+        Some(other) => bail!("Invalid --rotate value {other}; expected 0, 90, 180, or 270"),
+    };
 
     // Resolve transport → (remote address, whether to run adb forward)
     let (addr, run_adb) = if let Some(ref ip) = args.wifi {
@@ -54,88 +68,228 @@ fn main() -> Result<()> {
 
     if run_adb {
         match adb::forward(args.port) {
-            Ok(_)  => {}
+            Ok(_) => {}
             Err(e) => {
                 log::warn!("ADB forward skipped: {e}");
                 log::warn!("Tip: use --wifi <phone-ip> or --tether to connect without Developer Mode.");
             }
         }
     }
-    let shutdown = Arc::new(AtomicBool::new(false));
 
-    // Store a clone in the global so the signal handler can set it.
+    let shutdown = Arc::new(AtomicBool::new(false));
     SHUTDOWN.set(Arc::clone(&shutdown)).ok();
     unsafe {
-        libc::signal(libc::SIGINT,  handle_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
     }
 
-    // Jitter buffer
-    let cap_frames = ((args.jitter_ms as usize / 20) + 2).max(4);
-    let jitter_buf = JitterBuffer::new(cap_frames);
-    let jitter_net = jitter_buf.clone();
+    // ── Audio pipeline (optional) ────────────────────────────────────────────
+    let mut jitter_net: Option<JitterBuffer> = None;
+    let mut opus_decoder: Option<OpusDecoder> = None;
+    let mut _audio_thread = None;
 
-    // Audio backend — owns the pactl modules; Drop unloads them.
-    let mut backend = audio::detect_backend();
-    log::info!("Virtual microphone: '{}'", backend.device_name());
+    if audio_enabled {
+        cleanup_pa_modules();
 
-    let audio_buf    = jitter_buf.clone();
-    let _audio_thread = std::thread::Builder::new()
-        .name("svp-audio".into())
-        .spawn(move || {
-            if let Err(e) = backend.run(audio_buf) {
-                log::error!("Audio backend error: {e:#}");
-            }
-        })?;
+        let cap_frames = ((args.jitter_ms as usize / 20) + 2).max(4);
+        let jitter_buf = JitterBuffer::new(cap_frames);
+        jitter_net = Some(jitter_buf.clone());
+        opus_decoder = Some(OpusDecoder::new()?);
 
-    // Stats
+        let mut backend = audio::detect_backend();
+        log::info!("Virtual microphone: '{}'", backend.device_name());
+
+        let audio_buf = jitter_buf;
+        _audio_thread = Some(
+            std::thread::Builder::new()
+                .name("svp-audio".into())
+                .spawn(move || {
+                    if let Err(e) = backend.run(audio_buf) {
+                        log::error!("Audio backend error: {e:#}");
+                    }
+                })?,
+        );
+    }
+
+    // ── Video pipeline (optional) ────────────────────────────────────────────
+    let mut video_queue_net: Option<VideoQueue> = None;
+    let mut h264_decoder: Option<H264Decoder> = None;
+    let mut video_thread = None;
+
+    if video_enabled {
+        let mut sink = V4l2Sink::open(args.video_device.as_deref())?;
+        log::info!("Virtual webcam: '{}'", sink.device_path());
+
+        let queue = VideoQueue::new();
+        video_queue_net = Some(queue.clone());
+        h264_decoder = Some(H264Decoder::new()?);
+
+        let video_shutdown = Arc::clone(&shutdown);
+        video_thread = Some(
+            std::thread::Builder::new()
+                .name("svp-video".into())
+                .spawn(move || {
+                    if let Err(e) = sink.run(queue, video_shutdown) {
+                        log::error!("Video sink error: {e:#}");
+                    }
+                })?,
+        );
+    }
+
+    // ── Stats ────────────────────────────────────────────────────────────────
     let mut last_stats = Instant::now();
-    let mut total_sent = 0u64;
-    let mut lost_total = 0u64;
-    let mut decoder    = OpusDecoder::new()?;
+    let mut audio_received = 0u64;
+    let mut audio_lost = 0u64;
 
-    // Network receive loop — exits when shutdown is set (read timeout ≤ 5 s).
-    connection::run(&addr, Arc::clone(&shutdown), |pkt, stream| {
+    let mut video_frames_total = 0u64;
+    let mut video_frames_window = 0u64;
+    let mut video_bytes_window = 0u64;
+    let mut last_video_size: Option<(u32, u32)> = None;
+    let mut awaiting_video_keyframe = true;
+    let mut ctrl_seq = 0u32;
+
+    // ── Network receive loop ─────────────────────────────────────────────────
+    connection::run(&addr, Arc::clone(&shutdown), |event, stream| {
+        use connection::ConnectionEvent;
         use protocol::Packet;
-        match pkt {
-            Packet::Audio { seq, payload } => {
-                let mut frames = Vec::new();
-                if let Err(e) = decoder.decode(seq, &payload, &mut frames) {
-                    log::debug!("Decode error (seq {seq}): {e}");
-                    return;
+
+        match event {
+            ConnectionEvent::Connected => {
+                if let Some(dec) = opus_decoder.as_mut() {
+                    dec.reset_sequence();
                 }
-                for frame in frames {
-                    jitter_net.push_frame(&frame);
+                if let Some(vdec) = h264_decoder.as_mut() {
+                    vdec.flush();
+                    awaiting_video_keyframe = true;
+                    ctrl_seq = ctrl_seq.wrapping_add(1);
+                    if let Err(e) =
+                        protocol::write_control(stream, ctrl_seq, protocol::CTRL_REQUEST_IDR, &[])
+                    {
+                        log::debug!("Initial IDR request failed: {e}");
+                    }
                 }
-                total_sent += 1;
-                lost_total  = decoder.lost_packets;
+                return;
             }
-            Packet::Heartbeat { seq, timestamp_us } => {
-                if let Err(e) = protocol::write_heartbeat_echo(stream, seq, timestamp_us) {
-                    log::debug!("Heartbeat echo failed: {e}");
+            ConnectionEvent::Packet(pkt) => match pkt {
+                Packet::Audio { seq, payload } => {
+                    if let (Some(dec), Some(jbuf)) = (opus_decoder.as_mut(), jitter_net.as_ref()) {
+                        let mut frames = Vec::new();
+                        if let Err(e) = dec.decode(seq, &payload, &mut frames) {
+                            log::debug!("Opus decode error (seq {seq}): {e}");
+                            return;
+                        }
+                        for frame in frames {
+                            jbuf.push_frame(&frame);
+                        }
+                        audio_received += 1;
+                        audio_lost = dec.lost_packets;
+                    }
                 }
-            }
-            Packet::Control { .. } => {}
+                Packet::Video {
+                    seq,
+                    flags,
+                    rotation,
+                    payload,
+                    ..
+                } => {
+                    if let (Some(vdec), Some(vqueue)) =
+                        (h264_decoder.as_mut(), video_queue_net.as_ref())
+                    {
+                        let is_keyframe = (flags & protocol::VIDEO_FLAG_KEYFRAME) != 0;
+                        let is_config = (flags & protocol::VIDEO_FLAG_CONFIG) != 0;
+
+                        if awaiting_video_keyframe {
+                            if is_keyframe {
+                                awaiting_video_keyframe = false;
+                            } else if !is_config {
+                                // Skip P-frames until an IDR keyframe arrives to avoid visual corruption.
+                                return;
+                            }
+                        }
+
+                        video_bytes_window += payload.len() as u64;
+                        let rot = extra_rot_quarters.unwrap_or(rotation);
+                        match vdec.decode(&payload, rot) {
+                            Ok(Some(frame)) => {
+                                last_video_size = Some((frame.width, frame.height));
+                                vqueue.push_latest(frame);
+                                video_frames_total += 1;
+                                video_frames_window += 1;
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                log::debug!("H.264 decode error (seq {seq}): {e}");
+                                awaiting_video_keyframe = true;
+                                ctrl_seq = ctrl_seq.wrapping_add(1);
+                                let _ = protocol::write_control(
+                                    stream,
+                                    ctrl_seq,
+                                    protocol::CTRL_REQUEST_IDR,
+                                    &[],
+                                );
+                            }
+                        }
+                    }
+                }
+                Packet::Heartbeat { seq, timestamp_us } => {
+                    if let Err(e) = protocol::write_heartbeat_echo(stream, seq, timestamp_us) {
+                        log::debug!("Heartbeat echo failed: {e}");
+                    }
+                }
+                Packet::Control { .. } => {}
+            },
         }
 
-        if last_stats.elapsed() >= Duration::from_secs(5) {
-            let loss_pct = if total_sent > 0 {
-                lost_total as f64 / (total_sent + lost_total) as f64 * 100.0
-            } else {
-                0.0
-            };
-            log::info!(
-                "Stats — received: {total_sent}  lost: {lost_total}  loss: {loss_pct:.1}%  \
-                 buffer: {} frames",
-                jitter_net.len_frames()
-            );
+        let elapsed = last_stats.elapsed();
+        if elapsed >= Duration::from_secs(5) {
+            let secs = elapsed.as_secs_f64();
+            let mut parts = Vec::new();
+
+            if let Some(jbuf) = jitter_net.as_ref() {
+                let loss_pct = if audio_received > 0 {
+                    audio_lost as f64 / (audio_received + audio_lost) as f64 * 100.0
+                } else {
+                    0.0
+                };
+                parts.push(format!(
+                    "audio: {audio_received} pkts (lost {audio_lost}, {loss_pct:.1}%, buf {} fr)",
+                    jbuf.len_frames()
+                ));
+            }
+
+            if let Some(vqueue) = video_queue_net.as_ref() {
+                let fps = video_frames_window as f64 / secs;
+                let kbps = (video_bytes_window as f64 * 8.0) / (secs * 1000.0);
+                let res = match last_video_size {
+                    Some((w, h)) => format!("{w}x{h}"),
+                    None => "waiting".to_string(),
+                };
+                parts.push(format!(
+                    "video: {video_frames_total} fr ({res}, {fps:.1} fps, {kbps:.0} kbps, drop {})",
+                    vqueue.dropped_frames()
+                ));
+                video_frames_window = 0;
+                video_bytes_window = 0;
+            }
+
+            if !parts.is_empty() {
+                log::info!("Stats — {}", parts.join("  |  "));
+            }
             last_stats = Instant::now();
         }
     });
 
-    // Explicit named cleanup — covers the case where the audio thread's Drop
-    // hasn't run yet (e.g. the thread is blocked in pa.write).
-    cleanup_pa_modules();
+    // Wake and join the video thread so V4L2 fd closes cleanly.
+    if let Some(vq) = video_queue_net {
+        vq.wake_all();
+    }
+    if let Some(vt) = video_thread {
+        let _ = vt.join();
+    }
+
+    if audio_enabled {
+        cleanup_pa_modules();
+    }
 
     if run_adb {
         adb::remove_forward(args.port);
@@ -156,7 +310,10 @@ extern "C" fn handle_signal(_: libc::c_int) {
 /// Remove any svp virtual audio modules by scanning pactl's module list.
 /// Safe to call when no modules are loaded (pactl will simply find nothing).
 fn cleanup_pa_modules() {
-    let Ok(out) = Command::new("pactl").args(["list", "modules", "short"]).output() else {
+    let Ok(out) = Command::new("pactl")
+        .args(["list", "modules", "short"])
+        .output()
+    else {
         return;
     };
     let text = String::from_utf8_lossy(&out.stdout);

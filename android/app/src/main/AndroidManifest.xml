@@ -4,20 +4,28 @@
     <!-- Audio capture -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
-    <!-- TCP socket to localhost (ADB forward) -->
+    <!-- Camera capture -->
+    <uses-permission android:name="android.permission.CAMERA" />
+
+    <!-- TCP socket (ADB forward / Wi-Fi / USB tether) -->
     <uses-permission android:name="android.permission.INTERNET" />
 
     <!-- Foreground service -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
 
-    <!-- API 34+: foreground service type must be declared -->
+    <!-- API 34+: foreground service types must be declared -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+
+    <!-- API 33+: foreground service notification visibility -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- Keep CPU alive during streaming -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- Feature declarations (soft, not required to install) -->
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <application
         android:label="SVP"
@@ -36,7 +44,7 @@
         <service
             android:name=".service.MicStreamService"
             android:exported="false"
-            android:foregroundServiceType="microphone"
+            android:foregroundServiceType="microphone|camera"
             android:stopWithTask="false" />
 
     </application>

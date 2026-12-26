@@ -1,8 +1,9 @@
 # senses-via-phone (svp)
 
-Turn your Android phone into a low-latency USB microphone for Linux. Similar to WO Mic — no root required.
+Turn your Android phone into a low-latency **microphone and webcam** for Linux — no root required.
 
-Audio is captured on the phone, Opus-encoded, and streamed over TCP. Linux receives it and exposes a **"Phone Microphone"** virtual device that works in Discord, OBS, Zoom, Audacity, and any PipeWire / PulseAudio application.
+- **Microphone**: Captured on the phone, Opus-encoded, and exposed on Linux as **"Phone Microphone"** (PipeWire / PulseAudio).
+- **Camera**: Captured via Camera2 directly into hardware H.264 (`MediaCodec`), decoded via FFmpeg (`libavcodec`/`libswscale`), and exposed on Linux as **"Phone Camera"** via `v4l2loopback` — works in OBS, Discord, Zoom, Chrome, Firefox, and any V4L2 app.
 
 ---
 
@@ -16,6 +17,8 @@ Three ways to connect — choose based on what's convenient:
 | **Wi-Fi** | `svp --wifi <phone-ip>` | Phone and PC on the same network |
 | **USB / ADB** | `svp --usb` | Developer Mode + USB Debugging enabled |
 
+Add `--video` to stream the camera alongside audio (or `--no-audio --video` for camera only).
+
 **USB tethering** is the easiest no-developer-mode option — just plug in the cable and toggle one setting.
 
 ---
@@ -23,12 +26,15 @@ Three ways to connect — choose based on what's convenient:
 ## How it works
 
 ```
-Phone mic → Opus encode → TCP :12345
-                               ↕  (ADB forward  |  Wi-Fi  |  USB tether)
-                         Linux client → libpulse → "Phone Microphone"
+Phone mic    → Opus encode (JNI)       ┐
+                                       ├→ TCP :12345 (Protocol v2)
+Phone camera → H.264 encode (Surface)  ┘        ↕  (ADB forward | Wi-Fi | USB tether)
+                                         Linux client
+                                           ├→ libpulse  → "Phone Microphone"
+                                           └→ libavcodec + v4l2loopback → "Phone Camera"
 ```
 
-The Android app acts as a TCP server on port 12345. The Linux client connects to it using whichever transport you choose.
+The Android app acts as a TCP server on port `12345`. The Linux client connects to it using whichever transport you choose.
 
 ---
 
@@ -39,10 +45,11 @@ The Android app acts as a TCP server on port 12345. The Linux client connects to
 - USB cable (for USB / tethering modes)
 
 ### Linux
-- PipeWire (with `pipewire-pulse`) **or** PulseAudio
+- PipeWire (with `pipewire-pulse`) **or** PulseAudio (for microphone)
+- `v4l2loopback` kernel module (for webcam / `--video` mode)
 - `adb` — only needed for `--usb` mode
-- Rust toolchain (stable)
-- System libraries: `libopus`, `libpulse`
+- Rust toolchain (stable) + C compiler (`gcc` / `clang`)
+- System libraries: `libopus`, `libpulse`, FFmpeg (`libavcodec`, `libavutil`, `libswscale`), `pkg-config`
 
 ### Build tools (Android)
 - Android Studio **or** command-line Gradle
@@ -75,13 +82,13 @@ Install system dependencies:
 
 ```bash
 # Arch / CachyOS / Manjaro
-sudo pacman -S rust opus libpulse pipewire-pulse android-tools pkg-config
+sudo pacman -S rust opus libpulse pipewire-pulse ffmpeg v4l2loopback-dkms android-tools pkg-config
 
 # Ubuntu / Debian
-sudo apt install cargo libopus-dev libpulse-dev pipewire pipewire-pulse adb pkg-config
+sudo apt install cargo libopus-dev libpulse-dev libavcodec-dev libavutil-dev libswscale-dev v4l2loopback-dkms pipewire pipewire-pulse adb pkg-config
 ```
 
-> `android-tools` / `adb` is only required if you plan to use `--usb` mode.
+> `android-tools` / `adb` is only required for `--usb` mode. `v4l2loopback-dkms` is only required for `--video` mode.
 
 Build:
 
@@ -116,58 +123,48 @@ adb install app/build/outputs/apk/debug/app-debug.apk
 
 ## Running
 
-### Step 1 — Start the app on your phone
+### Step 1 — Load the virtual webcam module on Linux (for `--video`)
+
+If you plan to stream the phone camera, load `v4l2loopback` once per boot:
+
+```bash
+sudo modprobe v4l2loopback devices=1 video_nr=10 card_label="Phone Camera" exclusive_caps=1
+```
+
+> `exclusive_caps=1` is required so browsers (Chrome/Firefox), Discord, and Zoom recognize the virtual device as a webcam.
+
+### Step 2 — Start the app on your phone
 
 1. Open **SVP** on your phone.
-2. Tap **Start**.
-3. Grant the microphone permission when prompted.
+2. Select **Microphone**, **Camera**, or both.
+3. Tap **Start** and grant the requested permissions.
 4. The app shows connection hints for all three transport modes, including the phone's Wi-Fi IP.
 
-### Step 2 — Connect on Linux (pick one transport)
-
----
+### Step 3 — Connect on Linux
 
 #### USB tethering (no Developer Mode required)
-
-1. Plug the phone into the PC with a USB cable.
-2. On the phone: **Settings → Hotspot & tethering → USB tethering** → enable.
-3. Run:
 ```bash
-svp --tether
+svp --tether              # Microphone only
+svp --tether --video      # Microphone + Camera
+svp --tether --no-audio --video  # Camera only
 ```
-
-`--tether` auto-detects the phone's IP by parsing `ip route` and checking which default gateway belongs to a USB network interface (via sysfs). This works regardless of what subnet your phone assigns — `192.168.42.x`, `10.x.x.x`, or otherwise. If auto-detection fails, it falls back to `192.168.42.129` with a warning; you can always use `svp --wifi <phone-ip>` instead.
-
----
 
 #### Wi-Fi (no Developer Mode required)
-
-1. Make sure phone and PC are on the same Wi-Fi network.
-2. The phone's IP is shown in the SVP app after tapping **Start**.
-3. Run:
 ```bash
-svp --wifi 192.168.1.42   # use the IP shown in the app
+svp --wifi 192.168.1.42 --video
 ```
-
----
 
 #### USB / ADB (requires Developer Mode)
-
-1. Enable **Developer Options** on the phone (`Settings → About phone` → tap Build number 7×).
-2. Enable **USB Debugging** inside Developer Options.
-3. Plug in the USB cable and accept the authorization prompt on the phone.
-4. Run:
 ```bash
-svp --usb
+svp --usb --video
 ```
 
-The client runs `adb forward tcp:12345 tcp:12345` automatically.
+`--usb` runs `adb forward tcp:12345 tcp:12345` automatically.
 
----
+### Step 4 — Select your devices
 
-### Step 3 — Select the microphone
-
-In your application (Discord, OBS, etc.) select **Phone Microphone** as the input device.
+- Microphone: select **Phone Microphone** in Discord, OBS, Zoom, etc.
+- Webcam: select **Phone Camera** in OBS, Discord, Zoom, or browser settings.
 
 ---
 
@@ -176,17 +173,23 @@ In your application (Discord, OBS, etc.) select **Phone Microphone** as the inpu
 ```
 svp [OPTIONS]
 
+Streams:
+      --no-audio               Disable audio (microphone) streaming
+      --video                  Enable camera video streaming to a v4l2loopback virtual webcam
+      --video-device <PATH>    Explicit v4l2loopback device path (e.g. /dev/video10). Implies --video
+      --rotate <DEG>           Extra clockwise rotation override in degrees (0, 90, 180, 270) applied on Linux
+
 Transport (pick one):
-      --usb              USB via ADB port-forward (requires Developer Mode) [default]
-      --wifi <PHONE_IP>  Connect directly to phone's IP (same Wi-Fi network)
-      --tether           USB tethering — no Developer Mode required
+      --usb                    USB via ADB port-forward (requires Developer Mode) [default]
+      --wifi <PHONE_IP>        Connect directly to phone's IP (same Wi-Fi network)
+      --tether                 USB tethering — no Developer Mode required
 
 Options:
-      --port <PORT>        TCP port the SVP app listens on [default: 12345]
-      --jitter-ms <MS>     Jitter buffer depth in milliseconds [default: 60]
-      --no-adb             Skip `adb forward` (USB mode only)
-  -v, --verbose            Enable verbose logging
-  -h, --help               Print help
+      --port <PORT>            TCP port the SVP app listens on [default: 12345]
+      --jitter-ms <MS>         Target audio jitter buffer depth in milliseconds [default: 60]
+      --no-adb                 Skip `adb forward` (USB mode only)
+  -v, --verbose                Enable verbose logging
+  -h, --help                   Print help
 ```
 
 ---
@@ -195,12 +198,22 @@ Options:
 
 Open **Settings** (gear icon) in the app:
 
+### Audio
 | Setting | Default | Notes |
 |---|---|---|
-| Sample rate | 48 kHz | 16 / 44.1 / 48 kHz — restart required |
+| Sample rate | 48 kHz | 16 / 24 / 48 kHz |
 | Noise suppression | Off | Hardware-dependent |
 | Automatic gain control | Off | Hardware-dependent |
 | Echo cancellation | Off | Hardware-dependent |
+
+### Video (Camera)
+| Setting | Default | Notes |
+|---|---|---|
+| Camera | Back | Back / Front |
+| Resolution | 720p (1280×720) | 480p / 720p / 1080p |
+| Frame rate | 30 fps | 15 / 30 / 60 fps |
+| Bitrate | 3 Mbps | 1 / 2 / 3 / 5 / 8 Mbps |
+| Rotation | Auto | Auto (sensor) / 0° / 90° / 180° / 270° |
 
 Changes take effect on the next **Start**.
 
@@ -208,34 +221,35 @@ Changes take effect on the next **Start**.
 
 ## Troubleshooting
 
+### "No v4l2loopback virtual webcam device found"
+
+Load the kernel module:
+```bash
+sudo modprobe v4l2loopback devices=1 video_nr=10 card_label="Phone Camera" exclusive_caps=1
+```
+
+If `/dev/video10` exists but cannot be opened, verify your user is in the `video` group (`groups`) or pass `--video-device /dev/video10`.
+
+### Camera appears sideways or upside-down
+
+Either change **Rotation** in the Android app Settings (e.g. `0°`, `90°`, `180°`, `270°`), or override it immediately on Linux:
+```bash
+svp --usb --video --rotate 90
+```
+
+### "Phone Camera" doesn't show up in Chrome / Discord
+
+Make sure `v4l2loopback` was loaded with `exclusive_caps=1` and that `svp --video` is running (and has received at least one frame from the phone so the V4L2 format is configured).
+
 ### USB tethering — can't connect
 
 ```bash
-# Check the tether interface appeared
-ip link show   # look for usb0, enp0sXX, or similar
-
-# Verify the phone's address is reachable
+ip link show   # look for usb0, rndis0, enp*u*, etc.
 ping 192.168.42.129
 ```
 
 - Make sure "USB tethering" is **on**, not just "Hotspot".
-- Try a different USB cable or port.
-- If the auto-detected IP is wrong, run `ip route` and look for a route via a USB interface (e.g. `usb0`, `rndis0`, `enp*u*`); use `svp --wifi <gateway-ip>` as a fallback.
-
-### Wi-Fi — can't connect
-
-- Confirm phone and PC are on the **same** network (not guest vs main).
-- Check phone firewall / VPN isn't blocking port 12345.
-- Try pinging the phone IP from the PC first: `ping <phone-ip>`.
-
-### USB/ADB — "adb forward failed"
-
-```bash
-adb devices   # should show your device, not "unauthorized"
-```
-
-- Make sure USB Debugging is enabled and you accepted the authorization prompt.
-- Try: `adb kill-server && adb start-server`
+- If auto-detection picks the wrong IP, check `ip route` and run `svp --wifi <gateway-ip>`.
 
 ### "Phone Microphone" not appearing in applications
 
@@ -252,33 +266,24 @@ Increase the jitter buffer:
 svp --tether --jitter-ms 120
 ```
 
-For Wi-Fi specifically, a 120–160 ms buffer is recommended.
-
-### Build error: "libopus not found" (Linux)
+### Build error: FFmpeg or libopus not found (Linux)
 
 ```bash
-pkg-config --modversion opus   # should print a version
+pkg-config --modversion opus libavcodec libavutil libswscale
 ```
 
-Install `libopus-dev` (Debian/Ubuntu) or `opus` (Arch).
-
-### Build error: opus submodule missing (Android)
-
-```bash
-git submodule update --init
-ls android/app/src/main/cpp/opus/include/opus.h   # should exist
-```
+Install the missing development packages for your distro.
 
 ---
 
 ## Architecture notes
 
-- **Transport**: TCP socket. Android is the server (port 12345).
-- **Codec**: Opus VOIP mode, 20 ms frames, 32 kbps, 48 kHz mono.
-- **Packet format**: 18-byte header (magic `SV`, version, type, seq, timestamp µs, length) + payload + CRC32.
-- **Packet loss**: detected by sequence number gaps → Opus PLC fills in concealment frames.
-- **Virtual mic**: `pactl module-null-sink` + `module-remap-source`. Works with PipeWire (via `pipewire-pulse`) and native PulseAudio. Stale modules from a previous crash are cleaned up automatically on next launch.
-- **Backend detection**: checks `$XDG_RUNTIME_DIR/pipewire-0` at startup.
+- **Transport**: Single TCP socket on port `12345` (Android is the server) with a priority outbound queue (`Heartbeat/Control > Audio > Video`) and stale-P-frame dropping under congestion so video never stalls audio.
+- **Protocol v2**: 20-byte header (`SV`, version `0x02`, type, per-stream `seq`, timestamp µs, `u32` payload length) + payload + CRC32. Supports frames up to 4 MiB.
+- **Audio codec**: Opus VOIP mode, 20 ms frames, 32 kbps mono; sequence gaps trigger Opus PLC.
+- **Video codec**: Camera2 → `MediaCodec` hardware H.264 (`video/avc`) via zero-copy input `Surface`, low-latency mode (no B-frames), SPS/PPS prepended to IDR frames, and on-demand `CTRL_REQUEST_IDR` when Linux connects or recovers from errors.
+- **Virtual mic**: `pactl module-null-sink` + `module-remap-source` (PipeWire-pulse & PulseAudio).
+- **Virtual webcam**: FFmpeg `libavcodec` + `libswscale` (with YUV420P rotation) → `YUYV422` → `v4l2loopback`.
 
 ---
 
